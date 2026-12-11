@@ -758,7 +758,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let writer: AVAssetWriter
         let input: AVAssetWriterInput
         let adaptor: AVAssetWriterInputPixelBufferAdaptor
-        var acc: Frame
+        let stars: StarLayer
         let lut: [UInt8]
     }
     private var live: [LiveOut] = []
@@ -3553,7 +3553,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             liveIndex = 0
             live = Trail.allCases.compactMap { t in
                 guard let u = ShootStore.liveURL(dir, .starlapse, t), let m = makeLiveWriter(u, w, h) else { return nil }
-                return LiveOut(writer: m.0, input: m.1, adaptor: m.2, acc: Frame(w: w, h: h), lut: decayLUT(t.decay))
+                return LiveOut(writer: m.0, input: m.1, adaptor: m.2, stars: StarLayer(w: w, h: h), lut: decayLUT(t.decay))
             }
         }
         guard var cur = liveCur else { return }
@@ -3568,9 +3568,9 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
         for i in live.indices {
             if night {
-                live[i].acc.trail(with: cur, lut: live[i].lut)
+                live[i].stars.add(cur, lut: live[i].lut)
             } else {
-                live[i].acc = cur
+                live[i].stars.day(cur)
             }
             var pbo: CVPixelBuffer?
             if let pool = live[i].adaptor.pixelBufferPool {
@@ -3579,7 +3579,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, nil, &pbo)
             }
             guard let o = pbo else { continue }
-            live[i].acc.copy(to: o)
+            live[i].stars.out.copy(to: o)
             var tries = 0
             while !live[i].input.isReadyForMoreMediaData && tries < 300 {
                 usleep(10_000)
