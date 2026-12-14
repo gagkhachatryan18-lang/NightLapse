@@ -142,14 +142,15 @@ struct TestViewer: View {
                             .foregroundStyle(v.1 ? pal.text : pal.warn)
                     }
                     if let q = quality[idx] {
-                        ForEach(Array(q.verdict.enumerated()), id: \.offset) { _, v in
+                        ForEach(Array((UIMode.manual || UIMode.dev ? q.verdict : q.simpleVerdict).enumerated()), id: \.offset) { _, v in
                             Label(v.0, systemImage: v.1 ? "checkmark.circle" : "exclamationmark.triangle")
                                 .foregroundStyle(v.1 ? pal.text : pal.warn)
                         }
                     } else if !urls.isEmpty {
                         Text("Оцениваю фокус...").foregroundStyle(pal.dim)
                     }
-                    if !urls.isEmpty {
+                    // Оценка «хороший / плохой» - для сверки с Claude, только у разработчика
+                    if !urls.isEmpty && UIMode.dev {
                         HStack(spacing: 24) {
                             Button { rate(true) } label: { Label("Хороший", systemImage: "hand.thumbsup") }
                             Button { rate(false) } label: { Label("Плохой", systemImage: "hand.thumbsdown") }

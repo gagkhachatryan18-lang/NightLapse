@@ -6,9 +6,17 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # Закреплены образ и Xcode: новый Xcode на macos-latest может сам сломать сборку без правок кода
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+
+      - name: Select Xcode
+        shell: bash
+        run: |
+          X=/Applications/Xcode_26.6.app
+          if [ -d "$X" ]; then sudo xcode-select -s "$X"; else echo "::warning::$X нет на образе, беру Xcode по умолчанию"; fi
+          xcodebuild -version
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -37,18 +45,8 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
             build 2>&1 | tee build1.log
-
-      - name: Build Watch app
-        id: bw
-        continue-on-error: true
-        shell: bash
-        run: |
-          xcodebuild -project NightLapse.xcodeproj -target NightLapseWatch \
-            -configuration Release -sdk watchos SYMROOT="$PWD/buildw" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee buildw.log
-          ls buildw/Release-watchos || true
 
       - name: Package IPA
         if: always()
@@ -61,19 +59,6 @@ jobs:
             mkdir Payload
             cp -R "$APP" Payload/
             zip -qr out/NightLapse.ipa Payload
-            # Отдельный файл с приложением для часов: если с часами не поставится, основной остаётся как был
-            W="buildw/Release-watchos/NightLapseWatch.app"
-            if [ -d "$W" ]; then
-              mkdir -p Payload/NightLapse.app/Watch
-              cp -R "$W" Payload/NightLapse.app/Watch/
-              # Sideloadly меняет id приложения на com.gagik.nightlapse.899CHHP2NL (бесплатный Apple ID).
-              # Часы ищут телефонное приложение по этому id - прописываем сразу его
-              P=Payload/NightLapse.app/Watch/NightLapseWatch.app/Info.plist
-              /usr/libexec/PlistBuddy -c "Set :WKCompanionAppBundleIdentifier com.gagik.nightlapse.899CHHP2NL" "$P"
-              /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.gagik.nightlapse.899CHHP2NL.watchkitapp" "$P"
-              /usr/libexec/PlistBuddy -c "Print" "$P" | grep -i bundle
-              zip -qr out/NightLapse_watch.ipa Payload
-            fi
           fi
           ls -la out
 
@@ -83,14 +68,14 @@ jobs:
         run: |
           echo '### Ошибки сборки (если есть)' >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          grep -h "error:" build1.log buildw.log 2>/dev/null | sort -u | head -40 >> "$GITHUB_STEP_SUMMARY" || true
+          grep -h "error:" build1.log 2>/dev/null | sort -u | head -40 >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           # Те же ошибки отметками (annotations): их видно через API, даже когда логи недоступны
-          grep -h "error:" build1.log buildw.log 2>/dev/null | sort -u | head -40 | while IFS= read -r line; do
+          grep -h "error:" build1.log 2>/dev/null | sort -u | head -40 | while IFS= read -r line; do
             echo "::error::$line"
           done || true
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: ipa

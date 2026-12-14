@@ -161,6 +161,21 @@ enum LapseScene: String, CaseIterable, Identifiable {
     }
 }
 
+/// Простой режим (по умолчанию): человек выбирает режим, зум и длительность, касанием - точку фокуса.
+/// Выдержка, ISO, баланс белого, интервал и резкость по звёздам подбираются сами, цифры не показываются.
+/// «Ручные настройки» и «Для разработчика» - переключатели в Настройках
+enum UIMode {
+    static var manual: Bool { UserDefaults.standard.bool(forKey: "manualControls") }
+    static var dev: Bool { UserDefaults.standard.bool(forKey: "devMode") }
+    /// 3.0 (152): номер сборки = номер прогона GitHub Actions
+    static var version: String {
+        let i = Bundle.main.infoDictionary
+        let v = i?["CFBundleShortVersionString"] as? String ?? "?"
+        let b = i?["CFBundleVersion"] as? String ?? "?"
+        return "\(v) (\(b))"
+    }
+}
+
 /// 1/8 с, 0.5 с, 17 с
 /// Интервал: 0 - кадры подряд, без пауз
 func intervalText(_ v: Double) -> String { v < 0.001 ? "Подряд" : expText(v) }
@@ -758,7 +773,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let writer: AVAssetWriter
         let input: AVAssetWriterInput
         let adaptor: AVAssetWriterInputPixelBufferAdaptor
-        var acc: Frame
+        let stars: StarLayer
         let lut: [UInt8]
     }
     private var live: [LiveOut] = []
@@ -2148,6 +2163,20 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     private var infinityPending = false
 
+    /// Простой режим: всё, что спрятано, - снова само (выдержка, интервал, яркость, баланс белого).
+    /// Точку фокуса, выбранную касанием, не трогаем
+    func enforceAuto() {
+        guard phase == .idle, !UIMode.manual else { return }
+        let sc = sceneKind
+        expManual = false
+        intervalSeconds = sc.interval
+        evComp = sc.ev
+        isoAuto = true
+        wbAuto = true
+        syncExposure()
+        applyCamera()
+    }
+
     func applyScene(_ sc: LapseScene) {
         guard phase == .idle else { return }
         scene = sc.rawValue
@@ -2333,6 +2362,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             self.setAutoGain(1)
             self.setFrameTarget(c.exposure)
             self.holdUntil = CACurrentMediaTime() + Double(hold)
+            self.wbHeld = false
             self.mode = .test
             self.beginCaptureExposure(s, forceFocus: ff)
             if pf { self.plBegin(test: true, manual: man, hold: hold, angle: angle) }
@@ -2421,6 +2451,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             self.liveIndex = 0
             self.recStartQ = Date()
             self.holdUntil = CACurrentMediaTime() + Double(hold)
+            self.wbHeld = false
             self.mode = .record
             self.beginCaptureExposure(s, forceFocus: ff)
             if pf { self.plBegin(test: false, manual: man, hold: hold, angle: angle) }
@@ -2452,6 +2483,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             let s = currentSettings()
             queue.async {
                 if self.plActive { self.plStop() }
+                self.wbHeld = false
                 self.mode = .off
                 self.applyOnQueue(s)
             }
@@ -2525,7 +2557,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         Diag.event("Съёмка продолжена")
         LiveStatus.shared.update(state: "rec", note: "")
         phase = .recording
-        status = isoAuto ? "Продолжаю: подбор ISO..." : "Съёмка продолжена"
+        status = "Продолжаю съёмку"
         subDone = 0
         let s = currentSettings()
         let warm = warmupFrames()
@@ -3033,6 +3065,9 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
         if calibLeft == 0 {
             updateFrameTarget()
+            // Старый способ (видеопоток) тоже замораживает баланс белого после подбора света:
+            // 11.12 он оставался авто, и синий за ночь уплыл 1.5 -> 1.85
+            plHoldWB()
             let isTest = mode == .test
             DispatchQueue.main.async {
                 if self.phase == .recording { self.status = "Съёмка" }
@@ -3145,6 +3180,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
         if mode == .test && photoPending {
             mode = .off
+            wbHeld = false
             photoPending = false
             DispatchQueue.main.async { self.applyCamera() }
             let img = frame.flatMap { makeThumb($0, maxSide: 2000) }
@@ -3177,13 +3213,14 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
         if mode == .test {
             mode = .off
+            wbHeld = false
             DispatchQueue.main.async { self.applyCamera() }
             let img = frame.flatMap { makeThumb($0, maxSide: 2000) }
             // Каждый тест сохраняется: до старта можно пролистать, увеличить и экспортировать
             if let cg = frame.flatMap({ makeThumb($0, maxSide: 4000) })?.cgImage {
                 TestStore.save(cg, meta: metaSnapshot(["kind": "test_video_stream", "subframes": n, "mean": Double(mean)]))
             }
-            let note = cfg.isoAuto ? "Тест готов. ISO подобран: \(Int(curISO))" : "Тест готов: проверь яркость и резкость"
+            let note = !UIMode.manual ? "Тест готов" : (cfg.isoAuto ? "Тест готов. ISO подобран: \(Int(curISO))" : "Тест готов: проверь яркость и резкость")
             Diag.event("Тест: подкадров \(n), сенсор \(String(format: "%.4f", CMTimeGetSeconds(curDur))) с, ISO \(si(curISO)), "
                 + "усиление \(String(format: "%.2f", autoGain)), яркость \(String(format: "%.0f", mean)), выдержка \(cfg.exposure) с")
             DispatchQueue.main.async {
@@ -3553,7 +3590,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             liveIndex = 0
             live = Trail.allCases.compactMap { t in
                 guard let u = ShootStore.liveURL(dir, .starlapse, t), let m = makeLiveWriter(u, w, h) else { return nil }
-                return LiveOut(writer: m.0, input: m.1, adaptor: m.2, acc: Frame(w: w, h: h), lut: decayLUT(t.decay))
+                return LiveOut(writer: m.0, input: m.1, adaptor: m.2, stars: StarLayer(w: w, h: h), lut: decayLUT(t.decay))
             }
         }
         guard var cur = liveCur else { return }
@@ -3568,9 +3605,9 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
         for i in live.indices {
             if night {
-                live[i].acc.trail(with: cur, lut: live[i].lut)
+                live[i].stars.add(cur, lut: live[i].lut)
             } else {
-                live[i].acc = cur
+                live[i].stars.day(cur)
             }
             var pbo: CVPixelBuffer?
             if let pool = live[i].adaptor.pixelBufferPool {
@@ -3579,7 +3616,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, nil, &pbo)
             }
             guard let o = pbo else { continue }
-            live[i].acc.copy(to: o)
+            live[i].stars.out.copy(to: o)
             var tries = 0
             while !live[i].input.isReadyForMoreMediaData && tries < 300 {
                 usleep(10_000)
@@ -3651,6 +3688,7 @@ final class LapseEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     private func finishOnQueue() {
         if plActive { plStop() }
+        wbHeld = false
         mode = .off
         DispatchQueue.main.async { self.applyCamera() }
         suspended = false
@@ -3867,6 +3905,8 @@ struct ContentView: View {
     @State private var showShoots = false
     @AppStorage("guideSeen") private var guideSeen = false
     @State private var shootToOpen: URL?
+    /// Выкл. (по умолчанию) - простой режим: технические настройки и цифры спрятаны, всё подбирается само
+    @AppStorage("manualControls") private var manual = false
 
     enum Param { case brightness, exposure, interval, duration, focus }
 
@@ -3911,6 +3951,7 @@ struct ContentView: View {
         }
         .onAppear {
             e.configure()
+            e.enforceAuto()
             WatchLink.shared.attach(e)
             if let p = UserDefaults.standard.string(forKey: "pendingScene"), let sc = LapseScene(rawValue: p) {
                 UserDefaults.standard.removeObject(forKey: "pendingScene")
@@ -3923,6 +3964,7 @@ struct ContentView: View {
         // Вернулся в приложение - выдержка снова сама: днём не будет кадра, выставленного под ночь
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             if idle && e.expManual { e.exposureAuto() }
+            e.enforceAuto()
         }
         .onChange(of: e.testCount) {
             showTest = true
@@ -3938,6 +3980,7 @@ struct ContentView: View {
             e.syncExposure()
         }
         .onChange(of: e.wbAuto) { e.applyCamera() }
+        .onChange(of: manual) { if !manual { openParam = nil; e.enforceAuto() } }
         .onChange(of: e.evComp) { e.applyCamera() }
         .onChange(of: e.phase) {
             if e.phase != .idle { openParam = nil; panel = false }
@@ -4031,7 +4074,10 @@ struct ContentView: View {
 
     private var summaryPill: some View {
         HStack(spacing: 0) {
-            if e.sceneKind == .photo { photoLeftPill } else { shootLeftPill }
+            // Простой режим: выдержку и интервал не показываем, они подбираются сами
+            if manual {
+                if e.sceneKind == .photo { photoLeftPill } else { shootLeftPill }
+            }
             Spacer(minLength: 8)
             rightPill
         }
@@ -4172,7 +4218,8 @@ struct ContentView: View {
                               keepMark()
                           },
                           onPan: { dy in
-                              guard idle else { return }
+                              // Яркость пальцем - только в ручных настройках, в простом режиме её подбирает «Тест»
+                              guard idle, manual else { return }
                               e.nudgeBrightness(Double(-dy) / 120)
                               keepMark()
                           },
@@ -4245,12 +4292,14 @@ struct ContentView: View {
                     .stroke(t.accent, lineWidth: 1.5)
                     .frame(width: 72, height: 72)
                     .position(m)
-                VStack(spacing: 2) {
-                    Image(systemName: "sun.max")
-                    Text(String(format: "%+.1f", e.evComp)).font(.footnote.monospacedDigit())
+                if manual {
+                    VStack(spacing: 2) {
+                        Image(systemName: "sun.max")
+                        Text(String(format: "%+.1f", e.evComp)).font(.footnote.monospacedDigit())
+                    }
+                    .foregroundStyle(t.accent)
+                    .position(x: m.x + 58, y: m.y)
                 }
-                .foregroundStyle(t.accent)
-                .position(x: m.x + 58, y: m.y)
             }
         }
         .allowsHitTesting(false)
@@ -4282,7 +4331,7 @@ struct ContentView: View {
         if e.pauses > 0 && (e.phase == .recording || e.phase == .paused) { s += " · пауз: \(e.pauses)" }
         let cool = e.cooling && (e.phase == .recording || e.phase == .paused)
         if cool { s += " · нагрев: пауза +\(Int(e.coolExtra)) с" }
-        if e.phase == .recording && e.effExposure > 0 && e.effExposure < e.exposureSeconds - 0.01 {
+        if manual && e.phase == .recording && e.effExposure > 0 && e.effExposure < e.exposureSeconds - 0.01 {
             s += " · сейчас \(expText(e.effExposure))"
         }
         if e.hot && !cool { s += " · телефон перегрет" }
@@ -4374,18 +4423,25 @@ struct ContentView: View {
                 }
             } else {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 14) {
-                    // Выдержка вместо яркости: яркость - пальцем по кадру вверх-вниз
-                    paramCircle(.exposure, "stopwatch",
-                                e.expManual ? expText(e.exposureSeconds) : "Авто",
-                                warn: false)
+                    // Выдержка вместо яркости: яркость - пальцем по кадру вверх-вниз.
+                    // Простой режим: выдержка, интервал и ручной фокус спрятаны
+                    if manual {
+                        paramCircle(.exposure, "stopwatch",
+                                    e.expManual ? expText(e.exposureSeconds) : "Авто",
+                                    warn: false)
+                    }
                     if e.sceneKind != .photo {
-                        paramCircle(.interval, "timer", intervalText(e.intervalSeconds), warn: intervalWarn != nil)
+                        if manual {
+                            paramCircle(.interval, "timer", intervalText(e.intervalSeconds), warn: intervalWarn != nil)
+                        }
                         paramCircle(.duration, "hourglass",
                                     e.autoStopMin == 0 ? "Без ограничений" : durText(Double(e.autoStopMin) * 60),
                                     warn: durationWarn != nil)
                     }
-                    circleButton("viewfinder", "Фокус", focusShort, on: e.starFocused || openParam == .focus, warn: false) {
-                        showFocusMenu = true
+                    if manual {
+                        circleButton("viewfinder", "Фокус", focusShort, on: e.starFocused || openParam == .focus, warn: false) {
+                            showFocusMenu = true
+                        }
                     }
                     circleButton("moon", "Экран", "выкл.", on: false, warn: false) {
                         panel = false
@@ -4409,6 +4465,12 @@ struct ContentView: View {
                     }
                 }
                 if let w = firstWarning { warnText(w) }
+                if !manual {
+                    Text("Коснись кадра, где нужна резкость, потом «Тест». Свет и цвет подберутся сами")
+                        .font(.caption)
+                        .foregroundStyle(t.dim)
+                        .multilineTextAlignment(.center)
+                }
                 Text(planLine)
                     .font(.caption)
                     .foregroundStyle(t.dim)
@@ -4965,10 +5027,13 @@ struct SettingsSheet: View {
     @AppStorage("keepFrames") private var keepFrames = false
     @State private var panoTest = ""
     @State private var panoBusy = false
+    @AppStorage("manualControls") private var manual = false
+    @AppStorage("devMode") private var dev = false
 
     var body: some View {
         NavigationStack {
             Form {
+                if manual {
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
@@ -4989,8 +5054,7 @@ struct SettingsSheet: View {
                     }
                 } header: {
                     Text("Камера")
-                } footer: {
-                    Text("HD - Full HD 1080p: меньше места и заряда. Видео будет горизонтальным или вертикальным - как держишь телефон в момент старта")
+                }
                 }
 
                 Section {
@@ -5014,7 +5078,8 @@ struct SettingsSheet: View {
                 } header: {
                     Text("Сохранение")
                 } footer: {
-                    Text(keepFrames ? "Исходные кадры остаются в Файлы → На iPhone → NightLapse. Удалить их можно только вручную" : "После сохранения видео исходные кадры уходят в кеш: их можно монтировать в приложении, пока iOS не очистит кеш сама. В Файлах их не будет")
+                    Text("HD - Full HD 1080p: меньше места и заряда. Видео будет горизонтальным или вертикальным - как держишь телефон в момент старта. "
+                         + (keepFrames ? "Исходные кадры остаются в Файлы → На iPhone → NightLapse. Удалить их можно только вручную" : "После сохранения видео исходные кадры уходят в кеш: их можно монтировать в приложении, пока iOS не очистит кеш сама. В Файлах их не будет"))
                 }
 
                 Section {
@@ -5038,8 +5103,12 @@ struct SettingsSheet: View {
                         Text("15 мин").tag(900)
                         Text("1 ч").tag(3600)
                     }
+                    Toggle("Ручные настройки", isOn: $manual)
                 } header: {
                     Text("Съёмка")
+                } footer: {
+                    Text(manual ? "Выдержка, интервал, ручной фокус, яркость пальцем по кадру и баланс белого - вручную. Выключи, и всё снова будет подбираться само"
+                         : "Всё подбирается само: коснись кадра, где нужна резкость, нажми «Тест» - увидишь, каким будет кадр. Включи, чтобы задавать выдержку, интервал, фокус и баланс белого руками")
                 }
 
                 Section {
@@ -5050,6 +5119,7 @@ struct SettingsSheet: View {
                     Text("Приложение само записывает нажатия, экраны, подвисания, вылеты, настройки и данные по каждому кадру. Самопроверка показывает проблемы за сутки. Ничего не отправляется. Собери отчёт и пришли файл в чат с Claude")
                 }
 
+                if dev {
                 Section {
                     Toggle("Кадры как Фото", isOn: $e.photoFrames)
                     Toggle("Шумодав и подъём теней", isOn: $polish)
@@ -5084,12 +5154,24 @@ struct SettingsSheet: View {
                 } footer: {
                     Text("Кадры как Фото - новый способ: каждый кадр найтлапса и таймлапса снимается как в режиме «Фото», чище и без полос. Выключи, чтобы снимать старым способом. Сравнение - около 3 минут на штативе, больше 25 вариантов в «Тестах». RAW - в Файлы → NightLapse → RAW")
                 }
+                }
 
                 Section("Подсказки") {
                     Button("Показать подсказки снова") {
                         guideSeen = false
                         dismiss()
                     }
+                }
+
+                Section {
+                    Toggle("Для разработчика", isOn: $dev)
+                    HStack {
+                        Text("Версия")
+                        Spacer()
+                        Text(UIMode.version).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                } footer: {
+                    Text("Для разработчика - лабораторные проверки камеры и оценка тестов. Номер в скобках - номер сборки на GitHub")
                 }
             }
             .navigationTitle("Настройки")

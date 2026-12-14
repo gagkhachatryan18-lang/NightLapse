@@ -1465,6 +1465,8 @@ final class Renderer: ObservableObject {
         var dn = TemporalDenoise()
         var accA = Frame(w: w, h: h)          // Starlapse (или средний след в рилсе)
         var accB = Frame(w: w, h: h)          // длинный след в рилсе
+        // Starlapse: копятся только звёзды, небо и облака - из текущего кадра (без пятен от облаков)
+        let starLayer: StarLayer? = look == .starlapse ? StarLayer(w: w, h: h) : nil
         let lutA = decayLUT(reel ? Trail.medium.decay : trail.decay)
         let lutB = decayLUT(Trail.long.decay)
         var reelFrame = Frame(w: ow, h: oh)
@@ -1494,7 +1496,9 @@ final class Renderer: ObservableObject {
                 // Для следов - кадр с дорисованным путём звёзд, в таймлапсе-полосе рилса - как снят
                 var tr = cur
                 if night { gap.apply(&tr) }
-                if night { accA.trail(with: tr, lut: lutA) } else { accA = cur }
+                if let sl = starLayer {
+                    if night { sl.add(tr, lut: lutA) } else { sl.day(cur) }
+                } else if night { accA.trail(with: tr, lut: lutA) } else { accA = cur }
                 if reel {
                     if night { accB.trail(with: tr, lut: lutB) } else { accB = cur }
                 }
@@ -1509,7 +1513,8 @@ final class Renderer: ObservableObject {
             } else if look == .timelapse {
                 src = cur.geometry(grade)
             } else {
-                src = (mk?.blend(sky: accA, ground: cur) ?? accA).geometry(grade)
+                let skyF = starLayer?.out ?? accA
+                src = (mk?.blend(sky: skyF, ground: cur) ?? skyF).geometry(grade)
             }
             var pbo: CVPixelBuffer?
             if let pool = ad.pixelBufferPool {
@@ -3142,6 +3147,108 @@ struct ExportSheet: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
             content()
+        }
+    }
+}
+
+
+/// Следы звёзд без облаков. Копятся только звёзды (кадр минус размытое небо), а небо берётся из текущего кадра:
+/// облака плывут как есть и не оставляют пятен, фон не светлеет. Буферы одни на всё видео
+final class StarLayer {
+    let w: Int, h: Int
+    /// Накопленные звёзды (яркость над небом)
+    private var layer: Frame
+    /// Готовый кадр для видео
+    private(set) var out: Frame
+    private var bgm: [UInt8]
+    private let bw: Int, bh: Int
+    /// Всё слабее этого над средним по блоку 16×16 - небо, не звезда
+    private let thr = 8
+
+    init(w: Int, h: Int) {
+        self.w = w
+        self.h = h
+        bw = (w + 15) / 16
+        bh = (h + 15) / 16
+        layer = Frame(w: w, h: h)
+        out = Frame(w: w, h: h)
+        bgm = [UInt8](repeating: 0, count: bw * bh * 3)
+    }
+
+    private func copyOut(_ cur: Frame) {
+        guard cur.px.count == out.px.count else { out = cur; return }
+        cur.px.withUnsafeBytes { s in
+            out.px.withUnsafeMutableBytes { d in
+                if let sp = s.baseAddress, let dp = d.baseAddress { memcpy(dp, sp, s.count) }
+            }
+        }
+    }
+
+    /// Светлый кадр (днём): следа нет, кадр как есть
+    func day(_ cur: Frame) {
+        layer.px.withUnsafeMutableBytes { d in
+            if let dp = d.baseAddress { memset(dp, 0, d.count) }
+        }
+        copyOut(cur)
+    }
+
+    /// Ночной кадр: добавить звёзды в след, собрать кадр для видео
+    func add(_ cur: Frame, lut: [UInt8]) {
+        guard cur.w == w, cur.h == h, cur.px.count == w * h * 4, lut.count == 256 else { copyOut(cur); return }
+        let w = self.w, h = self.h, bw = self.bw, bh = self.bh, thr = self.thr
+        bgm.withUnsafeMutableBufferPointer { bp in
+            cur.px.withUnsafeBufferPointer { cp in
+                guard let bpp = bp.baseAddress, let cpp = cp.baseAddress else { return }
+                DispatchQueue.concurrentPerform(iterations: bh) { by in
+                    let y0 = by * 16, y1 = min(h, y0 + 16)
+                    for bx in 0..<bw {
+                        let x0 = bx * 16, x1 = min(w, x0 + 16)
+                        var sb = 0, sg = 0, sr = 0
+                        for y in y0..<y1 {
+                            var p = (y * w + x0) * 4
+                            for _ in x0..<x1 {
+                                sb += Int(cpp[p]); sg += Int(cpp[p + 1]); sr += Int(cpp[p + 2])
+                                p += 4
+                            }
+                        }
+                        let n = max(1, (y1 - y0) * (x1 - x0))
+                        let o = (by * bw + bx) * 3
+                        bpp[o] = UInt8(sb / n); bpp[o + 1] = UInt8(sg / n); bpp[o + 2] = UInt8(sr / n)
+                    }
+                }
+            }
+        }
+        lut.withUnsafeBufferPointer { tp in
+            bgm.withUnsafeBufferPointer { bp in
+                cur.px.withUnsafeBufferPointer { cp in
+                    layer.px.withUnsafeMutableBufferPointer { lp in
+                        out.px.withUnsafeMutableBufferPointer { op in
+                            guard let t = tp.baseAddress, let b = bp.baseAddress, let c = cp.baseAddress,
+                                  let l = lp.baseAddress, let o = op.baseAddress else { return }
+                            let bands = 16
+                            DispatchQueue.concurrentPerform(iterations: bands) { k in
+                                let y0 = h * k / bands, y1 = h * (k + 1) / bands
+                                for y in y0..<y1 {
+                                    let brow = (y >> 4) * bw
+                                    for x in 0..<w {
+                                        let p = (y * w + x) * 4
+                                        let bo = (brow + (x >> 4)) * 3
+                                        for ch in 0..<3 {
+                                            let v = Int(c[p + ch])
+                                            let s = max(0, v - Int(b[bo + ch]) - thr)
+                                            let old = Int(t[Int(l[p + ch])])
+                                            let m = s > old ? s : old
+                                            l[p + ch] = UInt8(m)
+                                            o[p + ch] = UInt8(min(255, v + m - s))
+                                        }
+                                        o[p + 3] = c[p + 3]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
