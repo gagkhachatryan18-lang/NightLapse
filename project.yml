@@ -22,8 +22,8 @@ targets:
       path: NightLapse/Info.plist
       properties:
         CFBundleDisplayName: NightLapse
-        CFBundleShortVersionString: "3.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSCameraUsageDescription: "Съёмка найтлапса и кадра дня"
         NSPhotoLibraryAddUsageDescription: "Сохранение видео и копий кадров в Фото"
         NSLocationWhenInUseUsageDescription: "Широта нужна, чтобы показать, где Полярная звезда: на такой высоте над горизонтом она стоит"
@@ -48,8 +48,8 @@ targets:
       path: Widget/Info.plist
       properties:
         CFBundleDisplayName: NightLapse
-        CFBundleShortVersionString: "3.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
   NightLapseWatch:
@@ -67,7 +67,7 @@ targets:
       path: Watch/Info.plist
       properties:
         CFBundleDisplayName: NightLapse
-        CFBundleShortVersionString: "3.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.gagik.nightlapse

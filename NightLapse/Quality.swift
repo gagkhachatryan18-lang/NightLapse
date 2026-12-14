@@ -45,6 +45,19 @@ struct FrameQuality {
         return v
     }
 
+    /// То же без цифр - для простого режима
+    var simpleVerdict: [(String, Bool)] {
+        var v: [(String, Bool)] = []
+        switch focus {
+        case .sharp: v.append(("Резко", true))
+        case .soft: v.append(("Резкость мягкая: коснись кадра и нажми «Тест» ещё раз", false))
+        case .off: v.append(("Нерезко: коснись кадра и нажми «Тест» ещё раз", false))
+        case .unknown: break
+        }
+        if stars >= 15 && elong > 1.8 { v.append(("Смаз: телефон двигался - поставь его устойчивее", false)) }
+        return v
+    }
+
     var csv: [String] {
         [String(stars), String(format: "%.2f", fwhm), String(format: "%.2f", elong), String(format: "%.1f", sky), String(format: "%.2f", noise)]
     }
